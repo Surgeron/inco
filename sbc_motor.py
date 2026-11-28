@@ -8,13 +8,18 @@ motor de encadenamiento hacia adelante definido en SBC-IngenioLaEsperanza-Colab.
 
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 from decimal import Decimal
+from html import escape
 from pathlib import Path
+import re
+import threading
 from typing import Any
 
 from pyvis.network import Network
 from rdflib import Graph, Literal, Namespace, OWL, RDF, RDFS, URIRef, XSD
+from rdflib.plugins.sparql import prepareQuery
 
 ing = Namespace("http://ingenio-la-esperanza.edu/ontologia#")
 
@@ -1031,6 +1036,84 @@ base_de_reglas: list[dict[str, Any]] = [
     ),
 ]
 
+_RE_TOKEN = re.compile(r"ing:([A-Za-z_][A-Za-z0-9_]*)")
+_LOCK_PREPARACION = threading.Lock()
+REGLAS_POR_ID: dict[str, dict[str, Any]] = {r["id"]: r for r in base_de_reglas}
+
+ETIQUETAS_INDICADORES: dict[str, str] = {
+    "vacioBajo": "Vacío bajo (< 60 cmHg)",
+    "tempEbullicionAlta": "Temperatura de ebullición alta",
+    "tempAlerta": "Temperatura en alerta preventiva (70–85 °C)",
+    "tempExcedida": "Temperatura excedida (> 85 °C o por vacío bajo)",
+    "azucarQuemado": "Azúcar quemado",
+    "colorOscuro": "Color oscuro inferido",
+    "brixBajo": "Brix de entrada bajo (< 60 °Bx)",
+    "brixAlto": "Brix de entrada alto (> 63 °Bx)",
+    "brixNormal": "Brix de entrada normal (60–63 °Bx)",
+    "semillaPoca": "Semilla poca (< 100)",
+    "semillaMucha": "Semilla mucha (> 150)",
+    "granoGrande": "Grano grande",
+    "granoChico": "Grano chico",
+    "purezaBaja": "Pureza baja por Brix",
+    "colorFuera": "Color fuera de ficha",
+    "granulometriaFuera": "Granulometría fuera de ficha",
+    "purezaFuera": "Pol/pureza fuera de ficha",
+    "sedimentosFuera": "Sedimentos fuera de ficha (> 30 mg/kg)",
+    "correccionSinEfecto": "Corrección sin efecto tras 3 horas",
+    "correccionLograda": "Corrección lograda (2 muestras OK)",
+    "seguimientoProgramado": "Seguimiento programado (2-3 h)",
+    "mielReingresada": "Miel disuelta reingresada al circuito",
+    "masaSeparadaParaReproceso": "Masa separada para reproceso",
+    "azucarLicuar": "Azúcar a licuar",
+}
+
+_PRED_A_CLAVE_MEDICION: dict[str, str] = {
+    (str(uri).split("#")[-1]): clave for clave, uri in PROPIEDADES_MEDICION.items()
+}
+_PRED_EVENTOS: dict[str, str] = {
+    (str(uri).split("#")[-1]): clave for clave, uri in PROPIEDADES_EVENTO.items()
+}
+_ACCIONES_CRITICAS = frozenset(
+    {
+        "PararTacho",
+        "LimpiarTacho",
+        "SepararMasaParaReproceso",
+        "DescargarTachoUrgente",
+        "EnfriarTacho",
+        "RecuperarVacio",
+    }
+)
+_NOTAS_LABELS = {
+    "advertencia": "Advertencia",
+    "plazoVerificacion": "Plazo de verificación",
+    "frecuenciaMuestrasInstantaneas": "Frecuencia de muestreo",
+    "prioridadControl": "Prioridad de control",
+}
+
+
+def _local(uri: Any) -> str:
+    s = str(uri)
+    return s.split("#")[-1] if "#" in s else s.rstrip("/").split("/")[-1]
+
+
+def _asegurar_metadatos_regla(regla: dict[str, Any]) -> None:
+    if "tokens_where" in regla and "_prepared" in regla:
+        return
+    with _LOCK_PREPARACION:
+        if "tokens_where" not in regla:
+            parte_where = regla["query"].split("WHERE", 1)[1]
+            regla["tokens_where"] = frozenset(_RE_TOKEN.findall(parte_where))
+        if "_prepared" not in regla:
+            regla["_prepared"] = prepareQuery(regla["query"])
+
+
+def preparar_reglas(reglas: list[dict[str, Any]] | None = None) -> None:
+    """Precompila las consultas SPARQL y extrae dependencias WHERE (idempotente y thread-safe)."""
+    if reglas is None:
+        reglas = base_de_reglas
+    for regla in reglas:
+        _asegurar_metadatos_regla(regla)
+
 
 def crear_caso_vacio(id_lote: str = "Lote_001", tipo_azucar: str = "CTA") -> dict[str, Any]:
     """Devuelve una estructura DATOS_CASO limpia lista para poblar."""
@@ -1094,8 +1177,7 @@ def validar_entrada(datos: dict[str, Any]) -> tuple[list[str], list[str]]:
 def crear_grafo_caso(datos: dict[str, Any]) -> tuple[Graph, URIRef]:
     """Crea un grafo RDF nuevo, copia el esquema y carga los hechos del caso."""
     grafo = Graph()
-    for triple in G_ESQUEMA:
-        grafo.add(triple)
+    grafo += G_ESQUEMA
     for prefijo, namespace in [
         ("ing", ing),
         ("rdf", RDF),
@@ -1149,39 +1231,45 @@ def crear_grafo_caso(datos: dict[str, Any]) -> tuple[Graph, URIRef]:
 def motor_inferencia(
     grafo: Graph, reglas: list[dict[str, Any]] | None = None, max_ciclos: int = 300
 ) -> tuple[list[tuple[Any, Any, Any, str]], list[dict[str, Any]]]:
-    """Ejecuta encadenamiento hacia adelante con resolución de conflictos por prioridad."""
+    """Ejecuta encadenamiento hacia adelante con consultas preparadas y agenda indexada."""
     if reglas is None:
         reglas = base_de_reglas
 
+    preparar_reglas(reglas)
     historial = [(s, p, o, "Inicial") for (s, p, o) in grafo]
     activaciones: list[dict[str, Any]] = []
+    candidatos: dict[int, list[tuple[Any, Any, Any]]] = {}
+    pendientes = set(range(len(reglas)))
     ciclo = 1
 
     while ciclo <= max_ciclos:
-        conjunto_conflicto = []
-        for regla in reglas:
-            resultado = grafo.query(regla["query"])
-            subgrafo = resultado.graph
-            nuevas = [t for t in subgrafo if t not in grafo]
+        for i in sorted(pendientes):
+            nuevas = [t for t in grafo.query(reglas[i]["_prepared"]).graph if t not in grafo]
             if nuevas:
-                conjunto_conflicto.append({"regla": regla, "tripletas": nuevas})
+                candidatos[i] = nuevas
+            else:
+                candidatos.pop(i, None)
 
-        if not conjunto_conflicto:
+        for i in list(candidatos):
+            if i not in pendientes:
+                resto = [t for t in candidatos[i] if t not in grafo]
+                if resto:
+                    candidatos[i] = resto
+                else:
+                    del candidatos[i]
+
+        if not candidatos:
             break
 
-        ganadora = max(conjunto_conflicto, key=lambda x: x["regla"]["prioridad"])
-        regla = ganadora["regla"]
+        i_gan = min(candidatos, key=lambda i: (-reglas[i]["prioridad"], i))
+        regla = reglas[i_gan]
 
-        tripletas_fmt = []
-        hechos_agregados = 0
-        for sujeto, predicado, objeto in ganadora["tripletas"]:
-            if (sujeto, predicado, objeto) not in grafo:
-                grafo.add((sujeto, predicado, objeto))
-                historial.append((sujeto, predicado, objeto, regla["id"]))
-                hechos_agregados += 1
-                tripletas_fmt.append(
-                    f"{format_valor(sujeto)} | {format_valor(predicado)} | {format_valor(objeto)}"
-                )
+        agregadas: list[tuple[Any, Any, Any]] = []
+        for t in candidatos.pop(i_gan):
+            if t not in grafo:
+                grafo.add(t)
+                historial.append((*t, regla["id"]))
+                agregadas.append(t)
 
         activaciones.append(
             {
@@ -1189,11 +1277,25 @@ def motor_inferencia(
                 "regla": regla["id"],
                 "prioridad": regla["prioridad"],
                 "descripcion": regla["descripcion"],
-                "hechos_nuevos": hechos_agregados,
-                "tripletas": tripletas_fmt,
+                "hechos_nuevos": len(agregadas),
+                "tripletas": [
+                    f"{format_valor(s)} | {format_valor(p)} | {format_valor(o)}"
+                    for s, p, o in agregadas
+                ],
+                "tripletas_raw": agregadas,
             }
         )
+
+        cambiados = {_local(p) for _, p, _ in agregadas} | {
+            _local(o) for _, _, o in agregadas if isinstance(o, URIRef)
+        }
+        pendientes = {j for j, r in enumerate(reglas) if r["tokens_where"] & cambiados}
         ciclo += 1
+
+    if ciclo > max_ciclos:
+        print(
+            "Se alcanzó el máximo de ciclos. Revisar posibles reglas recursivas o límite insuficiente."
+        )
 
     return historial, activaciones
 
@@ -1207,34 +1309,10 @@ def evaluar_caso(datos: dict[str, Any]) -> dict[str, Any]:
 
     estados = [format_valor(x) for x in grafo.objects(lote, ing.estadoLote)]
 
-    indicadores_map = [
-        (ing.vacioBajo, "Vacío bajo (< 60 cmHg)"),
-        (ing.tempEbullicionAlta, "Temperatura de ebullición alta"),
-        (ing.tempAlerta, "Temperatura en alerta preventiva (70–85 °C)"),
-        (ing.tempExcedida, "Temperatura excedida (> 85 °C o por vacío bajo)"),
-        (ing.azucarQuemado, "Azúcar quemado"),
-        (ing.colorOscuro, "Color oscuro inferido"),
-        (ing.brixBajo, "Brix de entrada bajo (< 60 °Bx)"),
-        (ing.brixAlto, "Brix de entrada alto (> 63 °Bx)"),
-        (ing.brixNormal, "Brix de entrada normal (60–63 °Bx)"),
-        (ing.semillaPoca, "Semilla poca (< 100)"),
-        (ing.semillaMucha, "Semilla mucha (> 150)"),
-        (ing.granoGrande, "Grano grande"),
-        (ing.granoChico, "Grano chico"),
-        (ing.purezaBaja, "Pureza baja por Brix"),
-        (ing.colorFuera, "Color fuera de ficha"),
-        (ing.granulometriaFuera, "Granulometría fuera de ficha"),
-        (ing.purezaFuera, "Pol/pureza fuera de ficha"),
-        (ing.sedimentosFuera, "Sedimentos fuera de ficha (> 30 mg/kg)"),
-        (ing.correccionSinEfecto, "Corrección sin efecto tras 3 horas"),
-        (ing.correccionLograda, "Corrección lograda (2 muestras OK)"),
-        (ing.seguimientoProgramado, "Seguimiento programado (2-3 h)"),
-        (ing.mielReingresada, "Miel disuelta reingresada al circuito"),
-    ]
     indicadores_detectados = [
         nombre
-        for prop, nombre in indicadores_map
-        if (lote, prop, Literal(True, datatype=XSD.boolean)) in grafo
+        for clave, nombre in ETIQUETAS_INDICADORES.items()
+        if (lote, ing[clave], Literal(True, datatype=XSD.boolean)) in grafo
     ]
 
     diagnosticos: list[dict[str, str]] = []
@@ -1310,78 +1388,383 @@ def evaluar_caso(datos: dict[str, Any]) -> dict[str, Any]:
         "plazos": plazos,
         "activaciones": activaciones,
         "historial_bh": historial_bh,
+        "historial_raw": historial,
         "grafo": grafo,
         "lote_uri": lote,
     }
 
 
-def exportar_grafo_pyvis(
-    grafo: Graph, lote_uri: URIRef, ruta_salida: str | Path = "grafo_ingenio.html"
-) -> str:
-    """Genera un archivo HTML interactivo con PyVis para inspeccionar el grafo RDF del caso."""
-    net = Network(height="750px", width="100%", directed=True, notebook=False, cdn_resources="in_line")
-    net.barnes_hut(gravity=-3500, central_gravity=0.25, spring_length=180)
+def _camel_a_palabras(texto: str) -> str:
+    return re.sub(r"([a-z])([A-Z])", r"\1 \2", texto).capitalize()
 
-    acciones_del_lote = set(grafo.objects(lote_uri, ing.recomiendaAccion))
-    opciones_del_lote = set(grafo.objects(lote_uri, ing.opcionDestinoMiel))
-    recursos_con_etiqueta = acciones_del_lote | opciones_del_lote
 
-    triples_visibles = [
-        t
-        for t in grafo
-        if t[0] == lote_uri or (t[0] in recursos_con_etiqueta and t[1] == RDFS.label)
-    ]
+def _nodo_de_hecho(p: Any, o: Any) -> tuple[str, str, str] | None:
+    pl = _local(p)
+    if pl in ("type", "label", "diagnosticoActivado"):
+        return None
 
-    nodos = set()
-    for s, p, o in triples_visibles:
-        if p == RDFS.label:
-            continue
-        nodos.add(s)
-        nodos.add(o)
+    if isinstance(o, Literal) and o.datatype == XSD.boolean and o.toPython() is False:
+        return None
 
-    for nodo in nodos:
-        etiqueta = grafo.value(nodo, RDFS.label)
-        label = str(etiqueta) if etiqueta else format_valor(nodo)
-        if isinstance(nodo, Literal):
-            net.add_node(
-                str(nodo),
-                label=label,
-                shape="box",
-                color="#FFF2CC",
-                title=f"Literal: {nodo.datatype}",
-            )
-        elif nodo == lote_uri:
-            net.add_node(
-                str(nodo),
-                label=label,
-                shape="ellipse",
-                color="#A7C7E7",
-                title="Lote evaluado",
-            )
-        elif (nodo, RDF.type, ing.Accion) in grafo:
-            net.add_node(
-                str(nodo),
-                label=label[:45],
-                shape="box",
-                color="#C8E6C9",
-                title=label,
-            )
+    if pl in _PRED_A_CLAVE_MEDICION:
+        clave = _PRED_A_CLAVE_MEDICION[pl]
+        nombre, unidad = ETIQUETAS_MEDICIONES[clave]
+        return f"med:{clave}", f"{nombre}\n{float(o):g} {unidad}".strip(), "medicion"
+
+    if pl == "colorMaxFichaUI":
+        return "ctx:colorMax", f"Límite color ficha\n{float(o):g} UI", "contexto"
+
+    if pl == "horasDesdeCorreccion":
+        val = float(o)
+        if val <= 0:
+            return None
+        return "ctx:horas", f"Horas desde corrección\n{val:g} h", "contexto"
+
+    if pl == "tipoAzucar":
+        ol = _local(o)
+        return f"tipo:{ol}", f"Azúcar {ol}", "contexto"
+
+    if pl in _PRED_EVENTOS:
+        if not (isinstance(o, Literal) and o.toPython() is True):
+            return None
+        clave = _PRED_EVENTOS[pl]
+        return f"ev:{pl}", ETIQUETAS_EVENTOS.get(clave, pl), "evento"
+
+    if pl == "dosMuestrasHorariasDentroFicha":
+        if not (isinstance(o, Literal) and o.toPython() is True):
+            return None
+        return f"ev:{pl}", "2 muestras horarias conformes", "evento"
+
+    if pl == "accionAplicada":
+        ol = _local(o)
+        return f"aplicada:{ol}", f"Acción ya aplicada:\n{ol}", "evento"
+
+    if (pl == "loteNoConforme" and isinstance(o, Literal) and o.toPython() is True) or (
+        pl == "estadoLote" and _local(o) == "NoConforme"
+    ):
+        return "estado:NoConforme", "Lote NO CONFORME", "estado_bad"
+
+    if (pl == "loteAprobado" and isinstance(o, Literal) and o.toPython() is True) or (
+        pl == "estadoLote" and _local(o) == "Aprobado"
+    ):
+        return "estado:Aprobado", "Lote APROBADO", "estado_ok"
+
+    if (pl == "loteEnDeposito" and isinstance(o, Literal) and o.toPython() is True) or (
+        pl == "estadoLote" and _local(o) == "EnDeposito"
+    ):
+        return "estado:EnDeposito", "Lote en depósito de retención", "estado_bad"
+
+    if pl in ("causaColor", "causaRaiz", "causaTecnica"):
+        ol = _local(o)
+        pref_map = {
+            "causaColor": "Causa de color",
+            "causaRaiz": "Causa raíz",
+            "causaTecnica": "Causa técnica",
+        }
+        nombre_c = CAUSAS_DESCRIPCION.get(ol, (ol, ""))[0]
+        return f"causa:{ol}", f"{pref_map[pl]}:\n{nombre_c}", "causa"
+
+    if pl == "recomiendaAccion":
+        ol = _local(o)
+        grupo = "accion_critica" if ol in _ACCIONES_CRITICAS else "accion"
+        return f"acc:{ol}", ACCIONES.get(ol, ol), grupo
+
+    if pl == "opcionDestinoMiel":
+        ol = _local(o)
+        return f"op:{ol}", ACCIONES.get(ol, ol), "opcion"
+
+    if pl in _NOTAS_LABELS:
+        return f"nota:{pl}", f"{_NOTAS_LABELS[pl]}:\n{str(o)}", "nota"
+
+    if isinstance(o, Literal) and o.toPython() is True:
+        return f"ind:{pl}", ETIQUETAS_INDICADORES.get(pl, _camel_a_palabras(pl)), "indicador"
+
+    return None
+
+
+def construir_grafo_inferencia(resultado: dict[str, Any]) -> dict[str, Any]:
+    """Construye un DAG causal limpio de inferencia (premisas → reglas → conclusiones)."""
+    lote = resultado["lote_uri"]
+    grafo: Graph = resultado["grafo"]
+    activaciones: list[dict[str, Any]] = resultado["activaciones"]
+
+    ciclo_de_hecho: dict[tuple[Any, Any, Any], int] = {
+        t: act["ciclo"] for act in activaciones for t in act.get("tripletas_raw", [])
+    }
+    hechos_lote = list(grafo.triples((lote, None, None)))
+
+    nodos: dict[str, dict[str, Any]] = {}
+    derivado_por: dict[str, list[str]] = {}
+    aristas_map: dict[tuple[str, str], list[str]] = {}
+
+    for act in activaciones:
+        c = act["ciclo"]
+        rid = act["regla"]
+        tokens = REGLAS_POR_ID[rid]["tokens_where"] if rid in REGLAS_POR_ID else frozenset()
+
+        premisas: list[tuple[str, str, str]] = []
+        premisas_ids: set[str] = set()
+        for t in hechos_lote:
+            if ciclo_de_hecho.get(t, 0) >= c:
+                continue
+            _, p, o = t
+            pl = _local(p)
+            if pl not in tokens:
+                continue
+            if isinstance(o, URIRef):
+                ol = _local(o)
+                if ol and ol[0].isupper() and ol not in tokens:
+                    continue
+            info = _nodo_de_hecho(p, o)
+            if info and info[0] not in premisas_ids:
+                premisas_ids.add(info[0])
+                premisas.append(info)
+
+        conclusiones: list[tuple[str, str, str]] = []
+        conclusiones_ids: set[str] = set()
+        for _, p, o in act.get("tripletas_raw", []):
+            info = _nodo_de_hecho(p, o)
+            if info and info[0] not in conclusiones_ids:
+                conclusiones_ids.add(info[0])
+                conclusiones.append(info)
+
+        for nid, label, grupo in premisas:
+            if nid not in nodos:
+                nodos[nid] = {"label": label, "grupo": grupo, "nivel": 0, "title": ""}
+
+        for nid, label, grupo in conclusiones:
+            if nid not in nodos:
+                nodos[nid] = {"label": label, "grupo": grupo, "nivel": 0, "title": ""}
+            derivado_por.setdefault(nid, [])
+            if rid not in derivado_por[nid]:
+                derivado_por[nid].append(rid)
+
+        for nid_p, _, _ in premisas:
+            for nid_c, _, _ in conclusiones:
+                if nid_p == nid_c:
+                    continue
+                lista_r = aristas_map.setdefault((nid_p, nid_c), [])
+                if rid not in lista_r:
+                    lista_r.append(rid)
+
+    for nid, info in nodos.items():
+        desc_base = info["label"].replace("\n", " — ")
+        if nid in derivado_por:
+            reglas_txt = ", ".join(r.split("_")[0] for r in derivado_por[nid])
+            info["title"] = f"{desc_base}\nDerivado por: {reglas_txt}"
         else:
-            net.add_node(
-                str(nodo),
-                label=label,
-                shape="dot",
-                color="#E0E0E0",
-                title=str(nodo),
-            )
+            info["title"] = desc_base
 
-    for s, p, o in triples_visibles:
-        if p == RDFS.label:
-            continue
-        net.add_edge(str(s), str(o), label=format_valor(p), arrows="to")
+    # Orden topológico (Kahn) por camino más largo desde fuentes
+    indeg: dict[str, int] = {nid: 0 for nid in nodos}
+    adj: dict[str, list[str]] = {nid: [] for nid in nodos}
+    for desde, hasta in aristas_map:
+        adj[desde].append(hasta)
+        indeg[hasta] += 1
 
-    net.show_buttons(filter_=["physics"])
+    cola: deque[str] = deque([nid for nid, deg in indeg.items() if deg == 0])
+    niveles: dict[str, int] = {nid: 0 for nid in nodos}
+    visitados = 0
+    while cola:
+        u = cola.popleft()
+        visitados += 1
+        for v in adj[u]:
+            if niveles[v] < niveles[u] + 1:
+                niveles[v] = niveles[u] + 1
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                cola.append(v)
+
+    if visitados < len(nodos):
+        nivel_fallback = (max(niveles.values()) + 1) if niveles else 0
+        for nid, deg in indeg.items():
+            if deg > 0:
+                niveles[nid] = nivel_fallback
+
+    for nid in nodos:
+        nodos[nid]["nivel"] = niveles[nid]
+
+    aristas = []
+    for (desde, hasta), rids in aristas_map.items():
+        lineas_tip = [
+            f"{rid.split('_')[0]}: {REGLAS_POR_ID[rid]['descripcion']}"
+            if rid in REGLAS_POR_ID
+            else rid
+            for rid in rids
+        ]
+        aristas.append(
+            {
+                "desde": desde,
+                "hasta": hasta,
+                "reglas": rids,
+                "title": "\n".join(lineas_tip),
+            }
+        )
+
+    return {"nodos": nodos, "aristas": aristas}
+
+
+def exportar_grafo_pyvis(
+    resultado: dict[str, Any], ruta_salida: str | Path = "grafo_ingenio.html", tema: str = "dark"
+) -> str:
+    """Genera un archivo HTML jerárquico e interactivo con PyVis para el flujo causal del caso."""
+    oscuro = tema == "dark"
+    fondo = "#0B1120" if oscuro else "#F8FAFC"
+    texto = "#F1F5F9" if oscuro else "#0F172A"
+    texto_muted = "#94A3B8" if oscuro else "#475569"
+    arista_color = "#64748B" if oscuro else "#94A3B8"
+    panel_bg = "rgba(15, 23, 42, 0.90)" if oscuro else "rgba(255, 255, 255, 0.94)"
+    panel_border = "#334155" if oscuro else "#CBD5E1"
+
+    paleta_grupos: dict[str, tuple[str, str, str]] = {
+        "medicion": ("#3B82F6", "#172554" if oscuro else "#DBEAFE", "Medición"),
+        "contexto": ("#64748B", "#1E293B" if oscuro else "#E2E8F0", "Contexto"),
+        "evento": ("#64748B", "#1E293B" if oscuro else "#E2E8F0", "Evento / Observación"),
+        "indicador": ("#F59E0B", "#451A03" if oscuro else "#FEF3C7", "Indicador"),
+        "causa": ("#F43F5E", "#4C0519" if oscuro else "#FFE4E6", "Diagnóstico / Causa"),
+        "estado_ok": ("#10B981", "#064E3B" if oscuro else "#D1FAE5", "Estado Aprobado"),
+        "estado_bad": ("#E11D48", "#4C0519" if oscuro else "#FFE4E6", "Estado No Conforme"),
+        "accion": ("#059669", "#064E3B" if oscuro else "#D1FAE5", "Acción Recomendada"),
+        "accion_critica": ("#EA580C", "#431407" if oscuro else "#FFEDD5", "Acción Crítica"),
+        "opcion": ("#8B5CF6", "#2E1065" if oscuro else "#EDE9FE", "Opción Jefe de Turno"),
+        "nota": ("#EAB308", "#422006" if oscuro else "#FEF9C3", "Advertencia / Seguimiento"),
+    }
+
+    grafo_inf = construir_grafo_inferencia(resultado)
+
+    net = Network(
+        height="92vh",
+        width="100%",
+        directed=True,
+        notebook=False,
+        cdn_resources="in_line",
+        bgcolor=fondo,
+        font_color=texto,
+    )
+
+    for nid, info in grafo_inf["nodos"].items():
+        borde, bg_n, _ = paleta_grupos.get(info["grupo"], paleta_grupos["contexto"])
+        net.add_node(
+            nid,
+            label=info["label"],
+            title=info["title"],
+            level=info["nivel"],
+            color={
+                "background": bg_n,
+                "border": borde,
+                "highlight": {"background": bg_n, "border": texto},
+                "hover": {"background": bg_n, "border": texto},
+            },
+            shape="box",
+            widthConstraint={"maximum": 210},
+        )
+
+    for arista in grafo_inf["aristas"]:
+        etiqueta_reglas = ", ".join(r.split("_")[0] for r in arista["reglas"])
+        net.add_edge(
+            arista["desde"],
+            arista["hasta"],
+            label=etiqueta_reglas,
+            title=arista["title"],
+            color={"color": arista_color, "highlight": texto, "hover": texto},
+        )
+
+    net.options = {
+        "layout": {
+            "hierarchical": {
+                "enabled": True,
+                "direction": "LR",
+                "sortMethod": "directed",
+                "levelSeparation": 300,
+                "nodeSpacing": 100,
+                "treeSpacing": 150,
+                "blockShifting": True,
+                "edgeMinimization": True,
+                "parentCentralization": True,
+            }
+        },
+        "physics": {"enabled": False},
+        "nodes": {
+            "shape": "box",
+            "margin": 10,
+            "borderWidth": 1.5,
+            "shapeProperties": {"borderRadius": 8},
+            "font": {"size": 13, "face": "Segoe UI", "color": texto},
+        },
+        "edges": {
+            "smooth": {
+                "enabled": True,
+                "type": "cubicBezier",
+                "forceDirection": "horizontal",
+                "roundness": 0.45,
+            },
+            "arrows": {"to": {"enabled": True, "scaleFactor": 0.6}},
+            "font": {
+                "size": 10,
+                "align": "middle",
+                "color": texto_muted,
+                "strokeWidth": 0,
+            },
+            "width": 1.3,
+        },
+        "interaction": {
+            "hover": True,
+            "navigationButtons": True,
+            "keyboard": True,
+            "tooltipDelay": 120,
+        },
+    }
+
     html_grafo = net.generate_html(notebook=False)
+
+    datos = resultado.get("datos_entrada", {})
+    id_lote = escape(str(datos.get("id_lote", "Lote")))
+    tipo_az = escape(str(datos.get("tipo_azucar", "")))
+    estados = resultado.get("estado_lote", [])
+    if "NoConforme" in estados or "EnDeposito" in estados:
+        dictamen_txt, dictamen_col = "NO CONFORME", "#F43F5E"
+    elif "Aprobado" in estados:
+        dictamen_txt, dictamen_col = "APROBADO", "#10B981"
+    elif datos.get("tipo_azucar") == "Organica":
+        dictamen_txt, dictamen_col = "ORGÁNICA (R47)", "#38BDF8"
+    else:
+        dictamen_txt, dictamen_col = "EN CURSO", "#F59E0B"
+    n_ciclos = len(resultado.get("activaciones", []))
+
+    grupos_presentes = {info["grupo"] for info in grafo_inf["nodos"].values()}
+    swatches_html = "".join(
+        f'<span style="display:inline-flex;align-items:center;gap:5px;margin-right:10px;">'
+        f'<span style="width:10px;height:10px;border-radius:3px;background:{bg_g};border:1.5px solid {borde_g};display:inline-block;"></span>'
+        f'<span>{escape(nombre_g)}</span></span>'
+        for grupo, (borde_g, bg_g, nombre_g) in paleta_grupos.items()
+        if grupo in grupos_presentes
+    )
+
+    overlay_html = (
+        f'<div style="position:fixed;top:12px;left:12px;right:12px;z-index:9999;'
+        f'background:{panel_bg};color:{texto};border:1px solid {panel_border};'
+        f'border-radius:10px;padding:10px 14px;font-family:Segoe UI,sans-serif;'
+        f'box-shadow:0 6px 20px rgba(0,0,0,0.22);backdrop-filter:blur(6px);">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">'
+        f'<div style="font-size:14px;font-weight:700;">'
+        f'Grafo de Inferencia Causal · {id_lote} ({tipo_az}) &nbsp;'
+        f'<span style="color:{dictamen_col};font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid {dictamen_col};">{dictamen_txt}</span>'
+        f'</div>'
+        f'<div style="font-size:12px;color:{texto_muted};">'
+        f'Flujo: Mediciones/Contexto → Indicadores → Diagnóstico → Estado/Acciones &nbsp;|&nbsp; '
+        f'{n_ciclos} ciclos · {len(grafo_inf["nodos"])} nodos · {len(grafo_inf["aristas"])} aristas'
+        f'</div>'
+        f'</div>'
+        f'<div style="margin-top:6px;font-size:11px;color:{texto_muted};display:flex;flex-wrap:wrap;gap:4px;">'
+        f'{swatches_html}'
+        f'</div>'
+        f'</div>'
+    )
+
+    if "<body>" in html_grafo:
+        html_grafo = html_grafo.replace("<body>", f"<body>\n{overlay_html}", 1)
+    else:
+        html_grafo = overlay_html + "\n" + html_grafo
 
     ruta = Path(ruta_salida).resolve()
     ruta.write_text(html_grafo, encoding="utf-8")
