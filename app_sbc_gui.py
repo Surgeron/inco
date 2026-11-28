@@ -1285,42 +1285,312 @@ def seleccionar_recomendacion_unica(resultado: dict[str, Any]) -> dict[str, Any]
     return ganadora
 
 
+def _habilitar_hidpi_windows() -> None:
+    """Activa escalado High-DPI en Windows antes de crear la ventana raíz."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _aplicar_barra_titulo_windows(ventana: tk.Tk | tk.Toplevel, oscuro: bool) -> None:
+    """Sincroniza la barra de título nativa de Windows con el tema oscuro/claro."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ventana.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(ventana.winfo_id()) or ventana.winfo_id()
+        valor = ctypes.c_int(1 if oscuro else 0)
+        for attr in (20, 19):
+            res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                ctypes.byref(valor),
+                ctypes.sizeof(valor),
+            )
+            if res == 0:
+                break
+    except Exception:
+        pass
+
+
+TEMAS: dict[str, dict[str, Any]] = {
+    "dark": {
+        "bg": "#0B1120",
+        "card": "#1E293B",
+        "border": "#2D3A4F",
+        "input_bg": "#0F172A",
+        "input_border": "#334155",
+        "list_bg": "#0F172A",
+        "fg": "#F1F5F9",
+        "fg_sec": "#94A3B8",
+        "fg_field": "#CBD5E1",
+        "accent": "#38BDF8",
+        "accent_hover": "#7DD3FC",
+        "accent_active": "#0EA5E9",
+        "accent_fg": "#082F49",
+        "btn_sec_bg": "#273549",
+        "btn_sec_hover": "#334155",
+        "btn_sec_active": "#1E293B",
+        "btn_sec_fg": "#F1F5F9",
+        "btn_sec_border": "#475569",
+        "disabled_bg": "#172033",
+        "disabled_fg": "#64748B",
+        "select_bg": "#0369A1",
+        "select_fg": "#F8FAFC",
+        "scroll_trough": "#0F172A",
+        "scroll_bg": "#334155",
+        "scroll_active": "#475569",
+        "arrow": "#CBD5E1",
+        "rec": {
+            "espera": ("#334155", "#E2E8F0", "#0F172A", "#F1F5F9", "#94A3B8"),
+            "info": ("#0C4A6E", "#BAE6FD", "#0F2537", "#E0F2FE", "#7DD3FC"),
+            "aprobado": ("#065F46", "#A7F3D0", "#0B2E26", "#D1FAE5", "#6EE7B7"),
+            "alerta": ("#78350F", "#FDE68A", "#2F210A", "#FEF3C7", "#FCD34D"),
+            "correccion": ("#7C2D12", "#FED7AA", "#311A0E", "#FFEDD5", "#FDBA74"),
+            "critico": ("#881337", "#FECDD3", "#33111D", "#FFE4E6", "#FDA4AF"),
+        },
+    },
+    "light": {
+        "bg": "#F3F5F8",
+        "card": "#FFFFFF",
+        "border": "#CBD5E1",
+        "input_bg": "#FFFFFF",
+        "input_border": "#CBD5E1",
+        "list_bg": "#F8FAFC",
+        "fg": "#0F172A",
+        "fg_sec": "#475569",
+        "fg_field": "#334155",
+        "accent": "#0284C7",
+        "accent_hover": "#0369A1",
+        "accent_active": "#075985",
+        "accent_fg": "#FFFFFF",
+        "btn_sec_bg": "#F1F5F9",
+        "btn_sec_hover": "#E2E8F0",
+        "btn_sec_active": "#CBD5E1",
+        "btn_sec_fg": "#0F172A",
+        "btn_sec_border": "#CBD5E1",
+        "disabled_bg": "#F1F5F9",
+        "disabled_fg": "#94A3B8",
+        "select_bg": "#DBEAFE",
+        "select_fg": "#1E3A8A",
+        "scroll_trough": "#F1F5F9",
+        "scroll_bg": "#CBD5E1",
+        "scroll_active": "#94A3B8",
+        "arrow": "#334155",
+        "rec": {
+            "espera": ("#E2E8F0", "#334155", "#F8FAFC", "#0F172A", "#475569"),
+            "info": ("#DBEAFE", "#1E40AF", "#EFF6FF", "#1E3A8A", "#1E40AF"),
+            "aprobado": ("#D1FAE5", "#065F46", "#ECFDF5", "#064E3B", "#065F46"),
+            "alerta": ("#FEF3C7", "#92400E", "#FFFBEB", "#78350F", "#92400E"),
+            "correccion": ("#FFEDD5", "#9A3412", "#FFF7ED", "#7C2D12", "#9A3412"),
+            "critico": ("#FFE4E6", "#9F1239", "#FFF1F2", "#881337", "#9F1239"),
+        },
+    },
+}
+
+
 class SBCApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("SBC · Ingenio La Esperanza")
         self.root.geometry("960x640")
         self.root.minsize(820, 540)
-        self.root.configure(bg="#F3F5F8")
 
+        self.tema_actual: str = "dark"
         self.hechos_ingresados: list[dict[str, Any]] = []
         self.resultado_actual: dict[str, Any] | None = None
         self.recomendacion_actual: dict[str, Any] | None = None
         self.hechos_filtrados: list[DefinicionHecho] = list(CATALOGO_HECHOS)
+        self._ventanas_detalle: list[tuple[tk.Toplevel, tk.Text]] = []
 
         # Precompilar reglas una sola vez al iniciar para respuesta inmediata.
         sbc_motor.preparar_reglas()
 
+        self.style = ttk.Style()
+        try:
+            self.style.theme_use("clam")
+        except tk.TclError:
+            pass
+
         self._configurar_estilos()
         self._construir_ui()
+        self._aplicar_tema()
         self._actualizar_lista_hechos_disponibles()
         self._recalcular_inferencia()
 
     def _configurar_estilos(self) -> None:
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("App.TFrame", background="#F3F5F8")
-        style.configure("Card.TFrame", background="#FFFFFF", relief="flat")
-        style.configure("Header.TLabel", background="#F3F5F8", foreground="#0F172A", font=("Segoe UI", 16, "bold"))
-        style.configure("Subheader.TLabel", background="#F3F5F8", foreground="#475569", font=("Segoe UI", 10))
-        style.configure("Section.TLabel", background="#FFFFFF", foreground="#0F172A", font=("Segoe UI", 11, "bold"))
-        style.configure("Field.TLabel", background="#FFFFFF", foreground="#334155", font=("Segoe UI", 9, "bold"))
-        style.configure("Hint.TLabel", background="#FFFFFF", foreground="#64748B", font=("Segoe UI", 9))
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 6))
-        style.configure("Secondary.TButton", font=("Segoe UI", 9), padding=(10, 5))
+        t = TEMAS[self.tema_actual]
+        style = self.style
+
+        style.configure("TFrame", background=t["bg"])
+        style.configure("App.TFrame", background=t["bg"])
+        style.configure("Card.TFrame", background=t["card"], relief="flat")
+
+        style.configure("TLabel", background=t["bg"], foreground=t["fg"])
+        style.configure("Header.TLabel", background=t["bg"], foreground=t["fg"], font=("Segoe UI", 16, "bold"))
+        style.configure("Subheader.TLabel", background=t["bg"], foreground=t["fg_sec"], font=("Segoe UI", 10))
+        style.configure("Section.TLabel", background=t["card"], foreground=t["fg"], font=("Segoe UI", 11, "bold"))
+        style.configure("Field.TLabel", background=t["card"], foreground=t["fg_field"], font=("Segoe UI", 9, "bold"))
+        style.configure("Hint.TLabel", background=t["card"], foreground=t["fg_sec"], font=("Segoe UI", 9))
+
+        style.configure(
+            "TButton",
+            background=t["btn_sec_bg"],
+            foreground=t["btn_sec_fg"],
+            bordercolor=t["btn_sec_border"],
+            lightcolor=t["btn_sec_bg"],
+            darkcolor=t["btn_sec_bg"],
+            focuscolor=t["accent"],
+            relief="flat",
+            borderwidth=1,
+            padding=(10, 5),
+        )
+        style.map(
+            "TButton",
+            background=[
+                ("disabled", t["disabled_bg"]),
+                ("pressed", t["btn_sec_active"]),
+                ("active", t["btn_sec_hover"]),
+            ],
+            foreground=[("disabled", t["disabled_fg"])],
+            bordercolor=[("focus", t["accent"]), ("active", t["accent"])],
+        )
+
+        style.configure(
+            "Primary.TButton",
+            background=t["accent"],
+            foreground=t["accent_fg"],
+            bordercolor=t["accent"],
+            lightcolor=t["accent"],
+            darkcolor=t["accent"],
+            focuscolor=t["accent_hover"],
+            relief="flat",
+            borderwidth=1,
+            font=("Segoe UI", 10, "bold"),
+            padding=(12, 6),
+        )
+        style.map(
+            "Primary.TButton",
+            background=[
+                ("disabled", t["disabled_bg"]),
+                ("pressed", t["accent_active"]),
+                ("active", t["accent_hover"]),
+            ],
+            foreground=[("disabled", t["disabled_fg"])],
+            bordercolor=[("active", t["accent_hover"]), ("focus", t["accent_hover"])],
+        )
+
+        style.configure(
+            "Secondary.TButton",
+            background=t["btn_sec_bg"],
+            foreground=t["btn_sec_fg"],
+            bordercolor=t["btn_sec_border"],
+            lightcolor=t["btn_sec_bg"],
+            darkcolor=t["btn_sec_bg"],
+            focuscolor=t["accent"],
+            relief="flat",
+            borderwidth=1,
+            font=("Segoe UI", 9),
+            padding=(10, 5),
+        )
+        style.map(
+            "Secondary.TButton",
+            background=[
+                ("disabled", t["disabled_bg"]),
+                ("pressed", t["btn_sec_active"]),
+                ("active", t["btn_sec_hover"]),
+            ],
+            foreground=[("disabled", t["disabled_fg"])],
+            bordercolor=[("focus", t["accent"]), ("active", t["accent"])],
+        )
+
+        style.configure(
+            "TEntry",
+            fieldbackground=t["input_bg"],
+            foreground=t["fg"],
+            insertcolor=t["fg"],
+            bordercolor=t["input_border"],
+            lightcolor=t["input_bg"],
+            darkcolor=t["input_bg"],
+            selectbackground=t["select_bg"],
+            selectforeground=t["select_fg"],
+            padding=(6, 4),
+        )
+        style.map(
+            "TEntry",
+            fieldbackground=[("disabled", t["disabled_bg"])],
+            foreground=[("disabled", t["disabled_fg"])],
+            bordercolor=[("focus", t["accent"]), ("active", t["border"])],
+        )
+
+        style.configure(
+            "TCombobox",
+            fieldbackground=t["input_bg"],
+            background=t["btn_sec_bg"],
+            foreground=t["fg"],
+            arrowcolor=t["arrow"],
+            bordercolor=t["input_border"],
+            lightcolor=t["btn_sec_bg"],
+            darkcolor=t["btn_sec_bg"],
+            selectbackground=t["select_bg"],
+            selectforeground=t["select_fg"],
+            padding=(6, 4),
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[
+                ("readonly", "disabled", t["disabled_bg"]),
+                ("readonly", t["input_bg"]),
+                ("disabled", t["disabled_bg"]),
+            ],
+            background=[
+                ("readonly", "active", t["btn_sec_hover"]),
+                ("readonly", t["btn_sec_bg"]),
+                ("active", t["btn_sec_hover"]),
+                ("disabled", t["disabled_bg"]),
+            ],
+            foreground=[
+                ("disabled", t["disabled_fg"]),
+                ("readonly", t["fg"]),
+            ],
+            selectbackground=[("readonly", t["input_bg"])],
+            selectforeground=[("readonly", t["fg"])],
+            arrowcolor=[("disabled", t["disabled_fg"]), ("readonly", t["arrow"])],
+            bordercolor=[("focus", t["accent"]), ("active", t["accent"])],
+        )
+
+        style.configure(
+            "TScrollbar",
+            background=t["scroll_bg"],
+            troughcolor=t["scroll_trough"],
+            bordercolor=t["border"],
+            lightcolor=t["scroll_bg"],
+            darkcolor=t["scroll_bg"],
+            arrowcolor=t["arrow"],
+            relief="flat",
+        )
+        style.map(
+            "TScrollbar",
+            background=[
+                ("pressed", t["scroll_active"]),
+                ("active", t["scroll_active"]),
+            ],
+        )
+
+        self.root.option_add("*TCombobox*Listbox.background", t["list_bg"])
+        self.root.option_add("*TCombobox*Listbox.foreground", t["fg"])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", t["select_bg"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", t["select_fg"])
 
     def _construir_ui(self) -> None:
         contenedor = ttk.Frame(self.root, style="App.TFrame", padding=18)
@@ -1339,35 +1609,44 @@ class SBCApp:
             style="Subheader.TLabel",
         ).pack(anchor="w", pady=(2, 0))
 
+        acciones_header = ttk.Frame(header, style="App.TFrame")
+        acciones_header.pack(side=tk.RIGHT, anchor="center")
+        self.btn_tema = ttk.Button(
+            acciones_header,
+            text="☀ Tema Claro",
+            style="Secondary.TButton",
+            command=self._alternar_tema,
+        )
+        self.btn_tema.pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
-            header,
+            acciones_header,
             text="Nuevo caso (Reiniciar)",
             style="Secondary.TButton",
             command=self._reiniciar_caso,
-        ).pack(side=tk.RIGHT, anchor="center")
+        ).pack(side=tk.LEFT)
 
         # --- 1. Panel de ingreso de hechos ---
-        card_ingreso = tk.Frame(
+        self.card_ingreso = tk.Frame(
             contenedor,
-            bg="#FFFFFF",
-            highlightbackground="#CBD5E1",
+            bg=TEMAS[self.tema_actual]["card"],
+            highlightbackground=TEMAS[self.tema_actual]["border"],
             highlightthickness=1,
             padx=16,
             pady=14,
         )
-        card_ingreso.pack(fill=tk.X, pady=(0, 12))
+        self.card_ingreso.pack(fill=tk.X, pady=(0, 12))
 
-        ttk.Label(card_ingreso, text="1. Ingresar un hecho", style="Section.TLabel").grid(
+        ttk.Label(self.card_ingreso, text="1. Ingresar un hecho", style="Section.TLabel").grid(
             row=0, column=0, columnspan=4, sticky="w", pady=(0, 10)
         )
 
-        ttk.Label(card_ingreso, text="Categoría", style="Field.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 8))
-        ttk.Label(card_ingreso, text="Hecho", style="Field.TLabel").grid(row=1, column=1, sticky="w", padx=(0, 8))
-        ttk.Label(card_ingreso, text="Valor", style="Field.TLabel").grid(row=1, column=2, sticky="w", padx=(0, 8))
+        ttk.Label(self.card_ingreso, text="Categoría", style="Field.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(self.card_ingreso, text="Hecho", style="Field.TLabel").grid(row=1, column=1, sticky="w", padx=(0, 8))
+        ttk.Label(self.card_ingreso, text="Valor", style="Field.TLabel").grid(row=1, column=2, sticky="w", padx=(0, 8))
 
         self.var_categoria = tk.StringVar(value="Todas")
         self.combo_categoria = ttk.Combobox(
-            card_ingreso,
+            self.card_ingreso,
             textvariable=self.var_categoria,
             values=CATEGORIAS_HECHOS,
             state="readonly",
@@ -1379,7 +1658,7 @@ class SBCApp:
 
         self.var_hecho = tk.StringVar()
         self.combo_hecho = ttk.Combobox(
-            card_ingreso,
+            self.card_ingreso,
             textvariable=self.var_hecho,
             state="readonly",
             width=40,
@@ -1388,7 +1667,7 @@ class SBCApp:
         self.combo_hecho.grid(row=2, column=1, sticky="ew", padx=(0, 10))
         self.combo_hecho.bind("<<ComboboxSelected>>", lambda _e: self._al_seleccionar_hecho())
 
-        self.frame_valor = tk.Frame(card_ingreso, bg="#FFFFFF")
+        self.frame_valor = tk.Frame(self.card_ingreso, bg=TEMAS[self.tema_actual]["card"])
         self.frame_valor.grid(row=2, column=2, sticky="ew", padx=(0, 10))
 
         self.var_valor = tk.StringVar()
@@ -1404,21 +1683,27 @@ class SBCApp:
         )
         self.combo_valor.bind("<Return>", lambda _e: self._agregar_hecho())
 
-        self.lbl_unidad = tk.Label(self.frame_valor, text="", bg="#FFFFFF", fg="#475569", font=("Segoe UI", 9, "bold"))
+        self.lbl_unidad = tk.Label(
+            self.frame_valor,
+            text="",
+            bg=TEMAS[self.tema_actual]["card"],
+            fg=TEMAS[self.tema_actual]["fg_sec"],
+            font=("Segoe UI", 9, "bold"),
+        )
 
         self.btn_agregar = ttk.Button(
-            card_ingreso,
+            self.card_ingreso,
             text="+ Agregar hecho",
             style="Primary.TButton",
             command=self._agregar_hecho,
         )
         self.btn_agregar.grid(row=2, column=3, sticky="e")
 
-        self.lbl_ayuda = ttk.Label(card_ingreso, text="", style="Hint.TLabel")
+        self.lbl_ayuda = ttk.Label(self.card_ingreso, text="", style="Hint.TLabel")
         self.lbl_ayuda.grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
-        card_ingreso.columnconfigure(1, weight=3)
-        card_ingreso.columnconfigure(2, weight=1)
+        self.card_ingreso.columnconfigure(1, weight=3)
+        self.card_ingreso.columnconfigure(2, weight=1)
 
         # --- Cuerpo principal: izquierda hechos / derecha recomendación única ---
         cuerpo = ttk.Frame(contenedor, style="App.TFrame")
@@ -1428,47 +1713,53 @@ class SBCApp:
         cuerpo.rowconfigure(0, weight=1)
 
         # Izquierda: Base de hechos ingresados
-        card_hechos = tk.Frame(
+        self.card_hechos = tk.Frame(
             cuerpo,
-            bg="#FFFFFF",
-            highlightbackground="#CBD5E1",
+            bg=TEMAS[self.tema_actual]["card"],
+            highlightbackground=TEMAS[self.tema_actual]["border"],
             highlightthickness=1,
             padx=14,
             pady=14,
         )
-        card_hechos.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.card_hechos.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
-        top_hechos = tk.Frame(card_hechos, bg="#FFFFFF")
-        top_hechos.pack(fill=tk.X, pady=(0, 8))
-        ttk.Label(top_hechos, text="2. Hechos ingresados", style="Section.TLabel").pack(side=tk.LEFT)
-        self.lbl_contador_hechos = tk.Label(top_hechos, text="0 hechos", bg="#FFFFFF", fg="#64748B", font=("Segoe UI", 9))
+        self.top_hechos = tk.Frame(self.card_hechos, bg=TEMAS[self.tema_actual]["card"])
+        self.top_hechos.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(self.top_hechos, text="2. Hechos ingresados", style="Section.TLabel").pack(side=tk.LEFT)
+        self.lbl_contador_hechos = tk.Label(
+            self.top_hechos,
+            text="0 hechos",
+            bg=TEMAS[self.tema_actual]["card"],
+            fg=TEMAS[self.tema_actual]["fg_sec"],
+            font=("Segoe UI", 9),
+        )
         self.lbl_contador_hechos.pack(side=tk.RIGHT)
 
-        list_wrap = tk.Frame(card_hechos, bg="#FFFFFF")
-        list_wrap.pack(fill=tk.BOTH, expand=True)
+        self.list_wrap = tk.Frame(self.card_hechos, bg=TEMAS[self.tema_actual]["card"])
+        self.list_wrap.pack(fill=tk.BOTH, expand=True)
 
-        scroll = ttk.Scrollbar(list_wrap, orient=tk.VERTICAL)
+        scroll = ttk.Scrollbar(self.list_wrap, orient=tk.VERTICAL)
         self.listbox_hechos = tk.Listbox(
-            list_wrap,
+            self.list_wrap,
             yscrollcommand=scroll.set,
             font=("Segoe UI", 10),
-            bg="#F8FAFC",
-            fg="#0F172A",
-            selectbackground="#DBEAFE",
-            selectforeground="#1E3A8A",
+            bg=TEMAS[self.tema_actual]["list_bg"],
+            fg=TEMAS[self.tema_actual]["fg"],
+            selectbackground=TEMAS[self.tema_actual]["select_bg"],
+            selectforeground=TEMAS[self.tema_actual]["select_fg"],
             borderwidth=0,
             highlightthickness=1,
-            highlightbackground="#E2E8F0",
+            highlightbackground=TEMAS[self.tema_actual]["border"],
             activestyle="none",
         )
         scroll.config(command=self.listbox_hechos.yview)
         self.listbox_hechos.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
-        bot_hechos = tk.Frame(card_hechos, bg="#FFFFFF")
-        bot_hechos.pack(fill=tk.X, pady=(10, 0))
+        self.bot_hechos = tk.Frame(self.card_hechos, bg=TEMAS[self.tema_actual]["card"])
+        self.bot_hechos.pack(fill=tk.X, pady=(10, 0))
         self.btn_quitar = ttk.Button(
-            bot_hechos,
+            self.bot_hechos,
             text="Quitar seleccionado",
             style="Secondary.TButton",
             command=self._quitar_hecho_seleccionado,
@@ -1478,37 +1769,38 @@ class SBCApp:
         # Derecha: Tarjeta única de recomendación
         self.card_rec = tk.Frame(
             cuerpo,
-            bg="#FFFFFF",
-            highlightbackground="#CBD5E1",
+            bg=TEMAS[self.tema_actual]["card"],
+            highlightbackground=TEMAS[self.tema_actual]["border"],
             highlightthickness=1,
             padx=20,
             pady=18,
         )
         self.card_rec.grid(row=0, column=1, sticky="nsew")
 
-        top_rec = tk.Frame(self.card_rec, bg="#FFFFFF")
-        top_rec.pack(fill=tk.X)
-        ttk.Label(top_rec, text="3. Recomendación del sistema", style="Section.TLabel").pack(side=tk.LEFT)
+        self.top_rec = tk.Frame(self.card_rec, bg=TEMAS[self.tema_actual]["card"])
+        self.top_rec.pack(fill=tk.X)
+        ttk.Label(self.top_rec, text="3. Recomendación del sistema", style="Section.TLabel").pack(side=tk.LEFT)
 
+        rec_espera = TEMAS[self.tema_actual]["rec"]["espera"]
         self.lbl_badge = tk.Label(
-            top_rec,
+            self.top_rec,
             text="SIN HECHOS",
-            bg="#E2E8F0",
-            fg="#334155",
+            bg=rec_espera[0],
+            fg=rec_espera[1],
             font=("Segoe UI", 9, "bold"),
             padx=10,
             pady=3,
         )
         self.lbl_badge.pack(side=tk.RIGHT)
 
-        self.frame_banner = tk.Frame(self.card_rec, bg="#F8FAFC", padx=18, pady=22)
+        self.frame_banner = tk.Frame(self.card_rec, bg=rec_espera[2], padx=18, pady=22)
         self.frame_banner.pack(fill=tk.BOTH, expand=True, pady=(14, 14))
 
         self.lbl_recomendacion = tk.Label(
             self.frame_banner,
             text="",
-            bg="#F8FAFC",
-            fg="#0F172A",
+            bg=rec_espera[2],
+            fg=rec_espera[3],
             font=("Segoe UI", 16, "bold"),
             wraplength=430,
             justify="left",
@@ -1519,8 +1811,8 @@ class SBCApp:
         self.lbl_subtitulo_rec = tk.Label(
             self.frame_banner,
             text="",
-            bg="#F8FAFC",
-            fg="#475569",
+            bg=rec_espera[2],
+            fg=rec_espera[4],
             font=("Segoe UI", 10),
             wraplength=430,
             justify="left",
@@ -1528,25 +1820,105 @@ class SBCApp:
         )
         self.lbl_subtitulo_rec.pack(fill=tk.X, anchor="nw", pady=(12, 0))
 
-        bot_rec = tk.Frame(self.card_rec, bg="#FFFFFF")
-        bot_rec.pack(fill=tk.X)
+        self.bot_rec = tk.Frame(self.card_rec, bg=TEMAS[self.tema_actual]["card"])
+        self.bot_rec.pack(fill=tk.X)
 
         self.lbl_resumen_motor = tk.Label(
-            bot_rec,
+            self.bot_rec,
             text="",
-            bg="#FFFFFF",
-            fg="#64748B",
+            bg=TEMAS[self.tema_actual]["card"],
+            fg=TEMAS[self.tema_actual]["fg_sec"],
             font=("Segoe UI", 9),
         )
         self.lbl_resumen_motor.pack(side=tk.LEFT)
 
         self.btn_ver_porque = ttk.Button(
-            bot_rec,
+            self.bot_rec,
             text="Ver por qué / regla",
             style="Secondary.TButton",
             command=self._abrir_detalle_explicacion,
         )
         self.btn_ver_porque.pack(side=tk.RIGHT)
+
+    def _alternar_tema(self) -> None:
+        self.tema_actual = "light" if self.tema_actual == "dark" else "dark"
+        self._aplicar_tema()
+
+    def _aplicar_tema(self) -> None:
+        t = TEMAS[self.tema_actual]
+        oscuro = self.tema_actual == "dark"
+
+        self._configurar_estilos()
+        self.root.configure(bg=t["bg"])
+        self.btn_tema.config(text="☀ Tema Claro" if oscuro else "🌙 Tema Oscuro")
+
+        for card in (self.card_ingreso, self.card_hechos, self.card_rec):
+            card.config(bg=t["card"], highlightbackground=t["border"], highlightcolor=t["border"])
+
+        for frame_interno in (
+            self.frame_valor,
+            self.top_hechos,
+            self.list_wrap,
+            self.bot_hechos,
+            self.top_rec,
+            self.bot_rec,
+        ):
+            frame_interno.config(bg=t["card"])
+
+        for lbl in (self.lbl_unidad, self.lbl_contador_hechos, self.lbl_resumen_motor):
+            lbl.config(bg=t["card"], fg=t["fg_sec"])
+
+        self.listbox_hechos.config(
+            bg=t["list_bg"],
+            fg=t["fg"],
+            selectbackground=t["select_bg"],
+            selectforeground=t["select_fg"],
+            highlightbackground=t["border"],
+            highlightcolor=t["accent"],
+        )
+
+        # Actualizar listboxes desplegables de combobox ya instanciados.
+        for combo in (self.combo_categoria, self.combo_hecho, self.combo_valor):
+            try:
+                popdown = self.root.tk.call("ttk::combobox::PopdownWindow", str(combo))
+                lb_path = f"{popdown}.f.l"
+                if self.root.tk.call("winfo", "exists", lb_path):
+                    self.root.tk.call(
+                        lb_path,
+                        "configure",
+                        "-background",
+                        t["list_bg"],
+                        "-foreground",
+                        t["fg"],
+                        "-selectbackground",
+                        t["select_bg"],
+                        "-selectforeground",
+                        t["select_fg"],
+                    )
+            except tk.TclError:
+                pass
+
+        if self.recomendacion_actual is not None and self.resultado_actual is not None:
+            self._pintar_recomendacion(self.recomendacion_actual, self.resultado_actual)
+
+        _aplicar_barra_titulo_windows(self.root, oscuro=oscuro)
+
+        ventanas_vivas: list[tuple[tk.Toplevel, tk.Text]] = []
+        for win, txt in self._ventanas_detalle:
+            if win.winfo_exists():
+                win.configure(bg=t["bg"])
+                txt.configure(
+                    bg=t["list_bg"],
+                    fg=t["fg"],
+                    insertbackground=t["fg"],
+                    selectbackground=t["select_bg"],
+                    selectforeground=t["select_fg"],
+                    highlightbackground=t["border"],
+                    highlightcolor=t["accent"],
+                )
+                _aplicar_barra_titulo_windows(win, oscuro=oscuro)
+                ventanas_vivas.append((win, txt))
+        self._ventanas_detalle = ventanas_vivas
 
     def _formato_opcion_combo(self, defn: DefinicionHecho) -> str:
         if self.var_categoria.get() == "Todas":
@@ -1672,20 +2044,13 @@ class SBCApp:
         self._pintar_recomendacion(self.recomendacion_actual, self.resultado_actual)
 
     def _pintar_recomendacion(self, rec: dict[str, Any], res: dict[str, Any]) -> None:
-        paleta = {
-            "espera": ("#E2E8F0", "#334155", "#F8FAFC", "#0F172A"),
-            "info": ("#DBEAFE", "#1E40AF", "#EFF6FF", "#1E3A8A"),
-            "aprobado": ("#D1FAE5", "#065F46", "#ECFDF5", "#064E3B"),
-            "alerta": ("#FEF3C7", "#92400E", "#FFFBEB", "#78350F"),
-            "correccion": ("#FFEDD5", "#9A3412", "#FFF7ED", "#7C2D12"),
-            "critico": ("#FFE4E6", "#9F1239", "#FFF1F2", "#881337"),
-        }
-        badge_bg, badge_fg, card_bg, text_fg = paleta.get(rec["nivel"], paleta["espera"])
+        paleta = TEMAS[self.tema_actual]["rec"]
+        badge_bg, badge_fg, card_bg, text_fg, sub_fg = paleta.get(rec["nivel"], paleta["espera"])
 
         self.lbl_badge.config(text=rec["badge"], bg=badge_bg, fg=badge_fg)
         self.frame_banner.config(bg=card_bg)
         self.lbl_recomendacion.config(text=rec["recomendacion"], bg=card_bg, fg=text_fg)
-        self.lbl_subtitulo_rec.config(text=rec["subtitulo"], bg=card_bg)
+        self.lbl_subtitulo_rec.config(text=rec["subtitulo"], bg=card_bg, fg=sub_fg)
 
         n_reglas = len(res["activaciones"])
         n_hechos_in = len(self.hechos_ingresados)
@@ -1703,23 +2068,29 @@ class SBCApp:
             return
         res = self.resultado_actual
         rec = self.recomendacion_actual
+        t = TEMAS[self.tema_actual]
 
         win = tk.Toplevel(self.root)
         win.title("Explicación de la inferencia — SBC")
         win.geometry("760x560")
-        win.configure(bg="#FFFFFF")
+        win.configure(bg=t["bg"])
 
-        frame = ttk.Frame(win, padding=14)
+        frame = ttk.Frame(win, style="App.TFrame", padding=14)
         frame.pack(fill=tk.BOTH, expand=True)
 
         txt = tk.Text(
             frame,
             wrap=tk.WORD,
             font=("Consolas", 10),
-            bg="#F8FAFC",
-            fg="#0F172A",
-            borderwidth=1,
-            relief="solid",
+            bg=t["list_bg"],
+            fg=t["fg"],
+            insertbackground=t["fg"],
+            selectbackground=t["select_bg"],
+            selectforeground=t["select_fg"],
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            highlightcolor=t["accent"],
             padx=10,
             pady=10,
         )
@@ -1765,7 +2136,7 @@ class SBCApp:
         txt.insert("1.0", "\n".join(lineas))
         txt.configure(state="disabled")
 
-        acciones_pie = ttk.Frame(win, padding=(14, 0, 14, 14))
+        acciones_pie = ttk.Frame(win, style="App.TFrame", padding=(14, 0, 14, 14))
         acciones_pie.pack(fill=tk.X)
         ttk.Button(
             acciones_pie,
@@ -1780,6 +2151,16 @@ class SBCApp:
             command=win.destroy,
         ).pack(side=tk.RIGHT)
 
+        _aplicar_barra_titulo_windows(win, oscuro=(self.tema_actual == "dark"))
+        entrada = (win, txt)
+        self._ventanas_detalle.append(entrada)
+
+        def _al_cerrar(event: tk.Event) -> None:
+            if event.widget is win and entrada in self._ventanas_detalle:
+                self._ventanas_detalle.remove(entrada)
+
+        win.bind("<Destroy>", _al_cerrar)
+
     def _abrir_grafo_html(self, parent: tk.Misc) -> None:
         if not self.resultado_actual or not self.resultado_actual["activaciones"]:
             messagebox.showinfo(
@@ -1789,11 +2170,16 @@ class SBCApp:
             )
             return
         ruta_tmp = Path(tempfile.gettempdir()) / "grafo_sbc_actual.html"
-        ruta_html = sbc_motor.exportar_grafo_pyvis(self.resultado_actual, ruta_salida=ruta_tmp, tema="light")
+        ruta_html = sbc_motor.exportar_grafo_pyvis(
+            self.resultado_actual,
+            ruta_salida=ruta_tmp,
+            tema=self.tema_actual,
+        )
         webbrowser.open(Path(ruta_html).as_uri())
 
 
 def main() -> None:
+    _habilitar_hidpi_windows()
     root = tk.Tk()
     SBCApp(root)
     root.mainloop()
