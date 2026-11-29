@@ -1,0 +1,91 @@
+================================================================================
+SBC — INGENIO LA ESPERANZA
+Asesor Virtual para la Gestión de Calidad y Retroalimentación Operativa
+Grupo 10 | Ingeniería del Conocimiento (2026)
+Repositorio: https://github.com/Surgeron/inco
+================================================================================
+
+1. REQUISITOS PREVIOS
+---------------------
+- Python 3.10 o superior instalado (incluye Tkinter por defecto en Windows).
+- Conexión a internet únicamente en el primer arranque para descargar las
+  librerías necesarias (rdflib y pyvis).
+
+
+2. OPCIÓN 1: INSTALACIÓN Y EJECUCIÓN LOCAL (INTERFAZ GRÁFICA)
+-------------------------------------------------------------
+Paso 1 - Obtener el proyecto:
+  Clonar el repositorio con Git:
+    git clone https://github.com/Surgeron/inco.git
+    cd inco
+  (Alternativa sin Git: descargar el ZIP desde GitHub, descomprimirlo y abrir
+   una terminal dentro de la carpeta del proyecto.)
+
+Paso 2 - Instalar dependencias (opcional):
+  Al iniciar la aplicación por primera vez, instala automáticamente las
+  dependencias faltantes. Si preferís instalarlas manualmente antes:
+    pip install -r requirements.txt
+
+Paso 3 - Ejecutar la aplicación:
+    python app_sbc_gui.py
+  (En Windows, si "python" no funciona, probá con: py app_sbc_gui.py)
+
+
+3. OPCIÓN 2: EJECUCIÓN EN GOOGLE COLAB (SIN INSTALAR NADA)
+----------------------------------------------------------
+1. Ingresar a https://colab.research.google.com
+2. Abrir el archivo SBC-IngenioLaEsperanza-Colab.ipynb desde GitHub o subiéndolo
+   desde la carpeta del repositorio.
+3. Ejecutar las celdas secuencialmente para evaluar casos de prueba.
+
+
+4. CÓMO USAR LA APLICACIÓN DE ESCRITORIO
+----------------------------------------
+La ventana se organiza en un botón superior ("Nuevo caso (Reiniciar)") y tres
+paneles principales:
+
+- 1. Ingresar un hecho:
+  Elegí una categoría (Contexto / Lote, Medición, Evento / Observación,
+  Hecho simbólico o Seguimiento), seleccioná el hecho, ingresá su valor
+  (o elegí una opción de la lista) y presioná "+ Agregar hecho" o Enter.
+
+- 2. Hechos ingresados:
+  Muestra todos los datos cargados en el caso actual. Si necesitás corregir
+  alguno, seleccionalo y presioná "Quitar seleccionado"; la recomendación se
+  recalcula al instante.
+
+- 3. Recomendación del sistema:
+  Muestra la recomendación principal priorizada. Desde ahí podés:
+  * Pulsar "Ver por qué / regla" para inspeccionar el diagnóstico, las medidas
+    secundarias y la traza completa de reglas activadas.
+  * Pulsar "Abrir grafo causal (HTML)" (dentro de la ventana de explicación)
+    para visualizar el grafo interactivo de causas en el navegador web.
+
+
+5. EJEMPLO RÁPIDO DE PRUEBA
+---------------------------
+Para comprobar el funcionamiento paso a paso:
+1. Contexto / Lote -> Tipo de azúcar: CTA
+2. Medición -> Color ICUMSA: 170 UI
+3. Medición -> Polarización (Pol): 99.7
+4. Medición -> Granulometría: 0.53 mm
+5. Medición -> Sedimentos: 20 mg/kg
+6. Medición -> Temperatura del tacho: 88 °C
+7. Medición -> Vacío del tacho: 55 cmHg
+
+Resultado esperado:
+- Recomendación principal: "Recuperar el vacío hasta 60-62 cm Hg."
+- Causa raíz detectada: Pérdida de vacío y quemado por temperatura.
+- Medidas complementarias disponibles en "Ver por qué / regla": enfriar el
+  tacho a 60-70 °C, separar y licuar el lote retenido (dejando el destino de
+  la miel a criterio del Jefe de Turno) y verificar la evolución a las 2-3 h.
+
+
+6. SOLUCIÓN RÁPIDA DE PROBLEMAS
+-------------------------------
+- "'python' no se reconoce como comando" (Windows):
+  Probá ejecutar "py app_sbc_gui.py" o reinstalá Python marcando la casilla
+  "Add Python to PATH".
+- Error "No module named tkinter" (Linux / Ubuntu / Debian):
+  Instalá el paquete de interfaz gráfica del sistema:
+    sudo apt update && sudo apt install python3-tk
