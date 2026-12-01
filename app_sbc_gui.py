@@ -26,6 +26,8 @@ import webbrowser
 
 def _asegurar_dependencias() -> None:
     """Instala rdflib y pyvis automáticamente si faltan al clonar el repositorio."""
+    if getattr(sys, "frozen", False):
+        return
     faltantes = [pkg for pkg in ("rdflib", "pyvis") if importlib.util.find_spec(pkg) is None]
     if not faltantes:
         return
@@ -2178,7 +2180,65 @@ class SBCApp:
         webbrowser.open(Path(ruta_html).as_uri())
 
 
+def _ejecutar_selftest(ruta_reporte: str) -> int:
+    """Ejecuta una verificación automatizada de inferencia, PyVis y GUI (útil para el .exe)."""
+    import traceback
+
+    reporte = Path(ruta_reporte)
+    try:
+        hechos_prueba = [
+            {"clave": "ctx:tipo_azucar", "etiqueta": "Tipo de azúcar", "valor": "CTA", "valor_texto": "CTA"},
+            {"clave": "med:vacio_cm_hg", "etiqueta": "Vacío del tacho", "valor": Decimal("55"), "valor_texto": "55 cmHg"},
+            {"clave": "med:temperatura_tacho_c", "etiqueta": "Temperatura del tacho", "valor": Decimal("88"), "valor_texto": "88 °C"},
+            {"clave": "med:color_ui", "etiqueta": "Color ICUMSA", "valor": Decimal("180"), "valor_texto": "180 UI"},
+        ]
+        res = evaluar_hechos_incrementales(hechos_prueba)
+        rec = seleccionar_recomendacion_unica(res)
+        assert len(res["activaciones"]) > 0, "No se dispararon reglas."
+        assert "NoConforme" in res["estado_lote"], f"Estado inesperado: {res['estado_lote']}"
+        assert rec["recomendacion"], "Recomendación principal vacía."
+
+        ruta_html = Path(tempfile.gettempdir()) / "grafo_sbc_selftest.html"
+        html_generado = Path(
+            sbc_motor.exportar_grafo_pyvis(res, ruta_salida=ruta_html, tema="dark")
+        )
+        contenido_html = html_generado.read_text(encoding="utf-8")
+        assert len(contenido_html) > 10_000, f"HTML demasiado pequeño: {len(contenido_html)}"
+        assert '"hierarchical"' in contenido_html, "Falta layout hierarchical en HTML PyVis."
+
+        _habilitar_hidpi_windows()
+        root = tk.Tk()
+        root.withdraw()
+        app = SBCApp(root)
+        app.hechos_ingresados = list(hechos_prueba)
+        app._refrescar_lista_hechos()
+        app._recalcular_inferencia()
+        root.update()
+        assert app.recomendacion_actual is not None
+        root.destroy()
+
+        resumen = "\n".join(
+            [
+                "SELF-TEST OK",
+                f"Frozen: {getattr(sys, 'frozen', False)}",
+                f"Ciclos: {len(res['activaciones'])}",
+                f"Estado: {res['estado_lote']}",
+                f"Recomendacion ({rec['regla']}): {rec['recomendacion']}",
+                f"PyVis HTML ({len(contenido_html)} bytes): {html_generado}",
+            ]
+        )
+        reporte.parent.mkdir(parents=True, exist_ok=True)
+        reporte.write_text(resumen, encoding="utf-8")
+        return 0
+    except Exception:
+        reporte.parent.mkdir(parents=True, exist_ok=True)
+        reporte.write_text(traceback.format_exc(), encoding="utf-8")
+        return 1
+
+
 def main() -> None:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--self-test":
+        sys.exit(_ejecutar_selftest(sys.argv[2]))
     _habilitar_hidpi_windows()
     root = tk.Tk()
     SBCApp(root)
